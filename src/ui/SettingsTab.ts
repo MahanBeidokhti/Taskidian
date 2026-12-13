@@ -24,7 +24,7 @@ export class ProjectTaskFocusSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Target Heading")
       .setDesc(
-        "Heading in your daily note to parse tasks from (matches plain text or # Markdown headings)."
+        "Heading in your daily note to parse tasks from (stops automatically at --- or the next section)."
       )
       .addText((text) =>
         text

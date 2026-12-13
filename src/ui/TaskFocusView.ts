@@ -8,6 +8,8 @@ import { TimeSummaryModal } from "./TimeSummaryModal";
 
 export const VIEW_TYPE_TASK_FOCUS = "project-task-focus-view";
 
+type TransitionDirection = "none" | "drill-down" | "zoom-up" | "next" | "prev";
+
 export class TaskFocusView extends ItemView {
   private readonly repository: ITaskRepository;
   private readonly timerService: ITimeTrackerService;
@@ -16,6 +18,9 @@ export class TaskFocusView extends ItemView {
   private activeFile: TFile | null = null;
   private parsedTree: ParsedTaskTree | null = null;
   private activeTaskId: string | null = null;
+  private isTreeDrawerOpen = false;
+  private isNotesExpanded = false;
+  private pendingTransition: TransitionDirection = "none";
 
   private timerValueEl: HTMLElement | null = null;
   private timerOwnEl: HTMLElement | null = null;
@@ -111,6 +116,7 @@ export class TaskFocusView extends ItemView {
       this.activeTaskId = null;
     }
 
+    this.pendingTransition = "none";
     this.render();
   }
 
@@ -135,16 +141,17 @@ export class TaskFocusView extends ItemView {
       await this.flushAndSaveCurrentTimer();
       this.timerService.start(activeTask.id);
     }
+    this.pendingTransition = "none";
     this.render();
   }
 
   async navigateToParent(): Promise<void> {
     const activeTask = this.getActiveTask();
     if (!activeTask || !activeTask.parent) {
-      new Notice("Already at a root project.");
+      new Notice("Already at a top-level project.");
       return;
     }
-    await this.focusTask(activeTask.parent.id);
+    await this.focusTask(activeTask.parent.id, "zoom-up");
   }
 
   openSummaryModal(): void {
@@ -181,7 +188,13 @@ export class TaskFocusView extends ItemView {
     return active ? TaskTreeUtils.getTextPath(active) : null;
   }
 
-  private async focusTask(taskId: string): Promise<void> {
+  private async focusTask(
+    taskId: string,
+    direction: TransitionDirection = "drill-down"
+  ): Promise<void> {
+    if (taskId === this.activeTaskId) {
+      return;
+    }
     const snapshot = this.timerService.getSnapshot();
     const wasRunning = snapshot.isRunning;
 
@@ -189,6 +202,11 @@ export class TaskFocusView extends ItemView {
     this.timerService.pause();
 
     this.activeTaskId = taskId;
+    this.pendingTransition = direction;
+
+    const nextTask = this.getActiveTask();
+    this.isNotesExpanded = Boolean(nextTask && nextTask.comments.length > 0);
+
     if (wasRunning) {
       this.timerService.start(taskId);
     }
@@ -234,13 +252,13 @@ export class TaskFocusView extends ItemView {
     this.timerValueEl = null;
     this.timerOwnEl = null;
 
-    this.renderTopBar(container);
+    this.renderMinimalTopBar(container);
 
     if (!this.activeFile) {
       this.renderEmptyState(
         container,
-        "No Markdown Note Selected",
-        "Open a daily note containing your project tasks to begin focusing."
+        "No Note Active",
+        "Open a daily note containing your project tasks to enter focus mode."
       );
       return;
     }
@@ -264,52 +282,73 @@ export class TaskFocusView extends ItemView {
       return;
     }
 
-    const body = container.createDiv({ cls: "ptf-focus-body" });
-    this.renderBreadcrumbs(body, activeTask);
-    this.renderActiveTaskCard(body, activeTask);
-    this.renderSubtasksSection(body, activeTask);
-    this.renderCommentsSection(body, activeTask);
+    const shell = container.createDiv({ cls: "ptf-workspace-shell" });
+
+    if (this.isTreeDrawerOpen) {
+      this.renderHierarchyDrawer(shell, this.parsedTree.roots, activeTask);
+    }
+
+    const transitionClass =
+      this.pendingTransition !== "none" ? `ptf-anim-${this.pendingTransition}` : "";
+    this.pendingTransition = "none";
+
+    const stage = shell.createDiv({ cls: `ptf-focus-stage ${transitionClass}` });
+    this.renderAncestorStack(stage, activeTask);
+    this.renderHeroTask(stage, activeTask);
+    this.renderSubtasksSection(stage, activeTask);
+    this.renderCommentsSection(stage, activeTask);
   }
 
-  private renderTopBar(container: HTMLElement): void {
+  private renderMinimalTopBar(container: HTMLElement): void {
     const topBar = container.createDiv({ cls: "ptf-topbar" });
 
-    const noteInfo = topBar.createDiv({ cls: "ptf-topbar-note" });
-    const fileIcon = noteInfo.createSpan({ cls: "ptf-icon-inline" });
+    const left = topBar.createDiv({ cls: "ptf-topbar-left" });
+    if (this.parsedTree && this.parsedTree.roots.length > 0) {
+      const treeBtn = left.createEl("button", {
+        cls: `ptf-icon-btn ${this.isTreeDrawerOpen ? "is-active" : ""}`,
+        attr: { "aria-label": "Toggle task hierarchy map" },
+      });
+      setIcon(treeBtn, "list-tree");
+      treeBtn.addEventListener("click", () => {
+        this.isTreeDrawerOpen = !this.isTreeDrawerOpen;
+        this.pendingTransition = "none";
+        this.render();
+      });
+    }
+
+    const notePill = left.createDiv({ cls: "ptf-note-pill" });
+    const fileIcon = notePill.createSpan({ cls: "ptf-icon-inline" });
     setIcon(fileIcon, "file-text");
-    noteInfo.createSpan({
+    notePill.createSpan({
       text: this.activeFile ? this.activeFile.basename : "No active note",
-      cls: "ptf-topbar-filename",
+      cls: "ptf-note-name",
     });
 
-    const actions = topBar.createDiv({ cls: "ptf-topbar-actions" });
-
+    const right = topBar.createDiv({ cls: "ptf-topbar-right" });
     if (this.parsedTree && this.parsedTree.roots.length > 0) {
-      const switcherBtn = actions.createEl("button", {
-        cls: "ptf-btn ptf-btn-ghost",
+      const switcherBtn = right.createEl("button", {
+        cls: "ptf-icon-btn",
         attr: { "aria-label": "Quick switch task" },
       });
       setIcon(switcherBtn, "search");
-      switcherBtn.createSpan({ text: "Switch" });
       switcherBtn.addEventListener("click", () => {
         if (!this.parsedTree) return;
         new TaskQuickSwitcherModal(this.app, this.parsedTree.roots, (selected) => {
-          void this.focusTask(selected.id);
+          void this.focusTask(selected.id, "drill-down");
         }).open();
       });
 
-      const summaryBtn = actions.createEl("button", {
-        cls: "ptf-btn ptf-btn-ghost",
+      const summaryBtn = right.createEl("button", {
+        cls: "ptf-icon-btn",
         attr: { "aria-label": "Today's time summary" },
       });
-      setIcon(summaryBtn, "clock");
-      summaryBtn.createSpan({ text: "Summary" });
+      setIcon(summaryBtn, "bar-chart-2");
       summaryBtn.addEventListener("click", () => this.openSummaryModal());
     }
 
-    const refreshBtn = actions.createEl("button", {
-      cls: "ptf-btn ptf-btn-icon",
-      attr: { "aria-label": "Reload from file" },
+    const refreshBtn = right.createEl("button", {
+      cls: "ptf-icon-btn",
+      attr: { "aria-label": "Sync from note" },
     });
     setIcon(refreshBtn, "refresh-cw");
     refreshBtn.addEventListener("click", () => {
@@ -317,144 +356,228 @@ export class TaskFocusView extends ItemView {
     });
   }
 
-  private renderEmptyState(
-    container: HTMLElement,
-    title: string,
-    description: string
+  private renderHierarchyDrawer(
+    shell: HTMLElement,
+    roots: TaskNode[],
+    activeTask: TaskNode
   ): void {
-    const empty = container.createDiv({ cls: "ptf-empty-state" });
-    const iconEl = empty.createDiv({ cls: "ptf-empty-icon" });
-    setIcon(iconEl, "target");
-    empty.createEl("h3", { text: title });
-    empty.createEl("p", { text: description });
+    const drawer = shell.createDiv({ cls: "ptf-tree-drawer" });
+    const drawerHeader = drawer.createDiv({ cls: "ptf-tree-drawer-header" });
+    drawerHeader.createSpan({ text: "Task Hierarchy", cls: "ptf-tree-drawer-title" });
+
+    const closeBtn = drawerHeader.createEl("button", {
+      cls: "ptf-icon-btn",
+      attr: { "aria-label": "Close hierarchy map" },
+    });
+    setIcon(closeBtn, "x");
+    closeBtn.addEventListener("click", () => {
+      this.isTreeDrawerOpen = false;
+      this.pendingTransition = "none";
+      this.render();
+    });
+
+    const treeContainer = drawer.createDiv({ cls: "ptf-tree-list" });
+    const activeAncestorIds = new Set(
+      TaskTreeUtils.getAncestors(activeTask).map((a) => a.id)
+    );
+
+    const renderBranch = (nodes: TaskNode[], depth: number): void => {
+      for (const node of nodes) {
+        const isCurrent = node.id === activeTask.id;
+        const isAncestor = activeAncestorIds.has(node.id);
+
+        const item = treeContainer.createDiv({
+          cls: `ptf-tree-node ${isCurrent ? "is-current" : ""} ${
+            isAncestor ? "is-ancestor" : ""
+          } ${node.completed ? "is-completed" : ""}`,
+        });
+        item.style.paddingLeft = `${depth * 16 + 10}px`;
+
+        if (depth > 0) {
+          const guide = item.createSpan({ cls: "ptf-tree-branch-mark" });
+          guide.setText("└");
+        }
+
+        const dot = item.createSpan({
+          cls: `ptf-tree-dot ${node.children.length > 0 ? "has-children" : ""}`,
+        });
+        void dot;
+
+        const label = item.createSpan({ text: node.text, cls: "ptf-tree-label" });
+        label.setAttribute("dir", "auto");
+
+        const totalSec = this.timerService.getDisplayTotalSeconds(node);
+        if (totalSec > 0) {
+          item.createSpan({
+            text: TaskTreeUtils.formatDurationCompact(totalSec),
+            cls: "ptf-tree-time",
+          });
+        }
+
+        item.addEventListener("click", () => {
+          const dir: TransitionDirection = isAncestor ? "zoom-up" : "drill-down";
+          void this.focusTask(node.id, dir);
+        });
+
+        if (node.children.length > 0) {
+          renderBranch(node.children, depth + 1);
+        }
+      }
+    };
+
+    renderBranch(roots, 0);
   }
 
-  private renderBreadcrumbs(container: HTMLElement, activeTask: TaskNode): void {
+  private renderAncestorStack(stage: HTMLElement, activeTask: TaskNode): void {
     const ancestors = TaskTreeUtils.getAncestors(activeTask);
-    const nav = container.createDiv({ cls: "ptf-breadcrumbs" });
+    const stackEl = stage.createDiv({ cls: "ptf-ancestor-stack" });
 
     if (ancestors.length === 0) {
-      nav.createSpan({ text: "Root Project", cls: "ptf-breadcrumb-root-label" });
+      const rootBadge = stackEl.createDiv({ cls: "ptf-root-pill" });
+      const icon = rootBadge.createSpan({ cls: "ptf-icon-inline" });
+      setIcon(icon, "folder-kanban");
+      rootBadge.createSpan({ text: this.getSettings().targetHeading });
       return;
     }
 
-    const upBtn = nav.createEl("button", {
-      cls: "ptf-btn ptf-btn-up",
-      attr: { "aria-label": "Navigate to parent task" },
-    });
-    setIcon(upBtn, "arrow-up");
-    upBtn.addEventListener("click", () => {
-      void this.navigateToParent();
-    });
-
-    const trail = nav.createDiv({ cls: "ptf-breadcrumb-trail" });
     ancestors.forEach((ancestor, idx) => {
-      const crumb = trail.createEl("button", {
+      const row = stackEl.createEl("button", {
+        cls: "ptf-ancestor-row",
+        attr: { "aria-label": `Zoom out to ${ancestor.text}` },
+      });
+      row.style.marginLeft = `${idx * 14}px`;
+
+      const iconWrap = row.createSpan({ cls: "ptf-ancestor-icon" });
+      setIcon(iconWrap, idx === ancestors.length - 1 ? "corner-left-up" : "chevron-up");
+
+      const textSpan = row.createSpan({
         text: ancestor.text,
-        cls: "ptf-breadcrumb-item",
+        cls: `ptf-ancestor-text ${ancestor.completed ? "is-completed" : ""}`,
       });
-      crumb.addEventListener("click", () => {
-        void this.focusTask(ancestor.id);
+      textSpan.setAttribute("dir", "auto");
+
+      row.addEventListener("click", () => {
+        void this.focusTask(ancestor.id, "zoom-up");
       });
-      if (idx < ancestors.length - 1) {
-        trail.createSpan({ text: "›", cls: "ptf-breadcrumb-sep" });
-      }
     });
   }
 
-  private renderActiveTaskCard(container: HTMLElement, activeTask: TaskNode): void {
-    const card = container.createDiv({ cls: "ptf-active-card" });
+  private renderHeroTask(stage: HTMLElement, activeTask: TaskNode): void {
+    const hero = stage.createDiv({ cls: "ptf-hero" });
 
-    const headerRow = card.createDiv({ cls: "ptf-active-header" });
+    const titleRow = hero.createDiv({ cls: "ptf-hero-title-row" });
 
-    const completeBtn = headerRow.createEl("button", {
-      cls: `ptf-complete-toggle ${activeTask.completed ? "is-completed" : ""}`,
+    const heroCheck = titleRow.createEl("button", {
+      cls: `ptf-hero-checkbox ${activeTask.completed ? "is-checked" : ""}`,
       attr: {
         "aria-label": activeTask.completed ? "Mark incomplete" : "Mark complete",
       },
     });
-    setIcon(completeBtn, activeTask.completed ? "check-square" : "square");
-    completeBtn.createSpan({
-      text: activeTask.completed ? "Completed" : "Mark Complete",
-    });
-    completeBtn.addEventListener("click", () => {
+    if (activeTask.completed) {
+      setIcon(heroCheck, "check");
+    }
+    heroCheck.addEventListener("click", () => {
       void this.toggleCompletion(activeTask);
     });
 
+    const titleEl = titleRow.createEl("h1", {
+      text: activeTask.text,
+      cls: `ptf-hero-title ${activeTask.completed ? "is-completed" : ""}`,
+    });
+    titleEl.setAttribute("dir", "auto");
+
+    // Progress bar if task has subtasks
+    if (activeTask.children.length > 0) {
+      const { total, completed } = TaskTreeUtils.countDescendants(activeTask);
+      const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
+
+      const progressWrap = hero.createDiv({ cls: "ptf-progress-wrap" });
+      const progressTrack = progressWrap.createDiv({ cls: "ptf-progress-track" });
+      const progressFill = progressTrack.createDiv({ cls: "ptf-progress-fill" });
+      progressFill.style.width = `${pct}%`;
+
+      progressWrap.createSpan({
+        text: `${completed}/${total} done`,
+        cls: "ptf-progress-label",
+      });
+    }
+
+    // Compact action strip: Timer pill + Sibling stepper
+    const controlStrip = hero.createDiv({ cls: "ptf-control-strip" });
+
+    const snapshot = this.timerService.getSnapshot();
+    const isRunningHere = snapshot.isRunning && snapshot.activeTaskId === activeTask.id;
+
+    const timerPill = controlStrip.createDiv({
+      cls: `ptf-timer-pill ${isRunningHere ? "is-running" : ""}`,
+    });
+
+    const playBtn = timerPill.createEl("button", {
+      cls: "ptf-timer-play-btn",
+      attr: { "aria-label": isRunningHere ? "Pause timer" : "Start timer" },
+    });
+    setIcon(playBtn, isRunningHere ? "pause" : "play");
+    playBtn.addEventListener("click", () => {
+      void this.toggleActiveTaskTimer();
+    });
+
+    const timerDigitsWrap = timerPill.createDiv({ cls: "ptf-timer-digits-wrap" });
+    this.timerValueEl = timerDigitsWrap.createSpan({ cls: "ptf-timer-digits" });
+    this.timerOwnEl = timerDigitsWrap.createSpan({ cls: "ptf-timer-own" });
+    this.updateTimerDisplay();
+
+    const resetBtn = timerPill.createEl("button", {
+      cls: "ptf-timer-reset-btn",
+      attr: { "aria-label": "Reset direct time" },
+    });
+    setIcon(resetBtn, "rotate-ccw");
+    resetBtn.addEventListener("click", () => {
+      if (!this.parsedTree) return;
+      this.timerService.reset(activeTask, this.parsedTree.roots);
+      void this.persistTree();
+      this.pendingTransition = "none";
+      this.render();
+    });
+
+    // Sibling navigation stepper
     const siblings = TaskTreeUtils.getSiblings(
       activeTask,
       this.parsedTree?.roots ?? []
     );
     const currentIndex = siblings.findIndex((s) => s.id === activeTask.id);
 
-    const siblingNav = headerRow.createDiv({ cls: "ptf-sibling-nav" });
-    const prevBtn = siblingNav.createEl("button", {
-      cls: "ptf-btn ptf-btn-icon",
-      attr: { "aria-label": "Previous sibling task" },
-    });
-    setIcon(prevBtn, "chevron-left");
-    prevBtn.disabled = currentIndex <= 0;
-    prevBtn.addEventListener("click", () => {
-      if (currentIndex > 0) {
-        void this.focusTask(siblings[currentIndex - 1].id);
-      }
-    });
+    if (siblings.length > 1) {
+      const stepper = controlStrip.createDiv({ cls: "ptf-sibling-stepper" });
 
-    siblingNav.createSpan({
-      text: `${currentIndex + 1} / ${siblings.length}`,
-      cls: "ptf-sibling-counter",
-    });
+      const prevBtn = stepper.createEl("button", {
+        cls: "ptf-icon-btn",
+        attr: { "aria-label": "Previous sibling" },
+      });
+      setIcon(prevBtn, "chevron-left");
+      prevBtn.disabled = currentIndex <= 0;
+      prevBtn.addEventListener("click", () => {
+        if (currentIndex > 0) {
+          void this.focusTask(siblings[currentIndex - 1].id, "prev");
+        }
+      });
 
-    const nextBtn = siblingNav.createEl("button", {
-      cls: "ptf-btn ptf-btn-icon",
-      attr: { "aria-label": "Next sibling task" },
-    });
-    setIcon(nextBtn, "chevron-right");
-    nextBtn.disabled = currentIndex === -1 || currentIndex >= siblings.length - 1;
-    nextBtn.addEventListener("click", () => {
-      if (currentIndex >= 0 && currentIndex < siblings.length - 1) {
-        void this.focusTask(siblings[currentIndex + 1].id);
-      }
-    });
+      stepper.createSpan({
+        text: `${currentIndex + 1} / ${siblings.length}`,
+        cls: "ptf-stepper-count",
+      });
 
-    const titleEl = card.createEl("h1", {
-      text: activeTask.text,
-      cls: `ptf-active-title ${activeTask.completed ? "is-completed" : ""}`,
-    });
-    titleEl.setAttribute("title", activeTask.text);
-
-    const timerBar = card.createDiv({ cls: "ptf-timer-bar" });
-    const timerReadout = timerBar.createDiv({ cls: "ptf-timer-readout" });
-
-    this.timerValueEl = timerReadout.createDiv({ cls: "ptf-timer-digits" });
-    this.timerOwnEl = timerReadout.createDiv({ cls: "ptf-timer-own" });
-    this.updateTimerDisplay();
-
-    const timerControls = timerBar.createDiv({ cls: "ptf-timer-controls" });
-    const snapshot = this.timerService.getSnapshot();
-    const isThisRunning = snapshot.isRunning && snapshot.activeTaskId === activeTask.id;
-
-    const playPauseBtn = timerControls.createEl("button", {
-      cls: `ptf-btn ${isThisRunning ? "ptf-btn-warning" : "ptf-btn-primary"}`,
-    });
-    setIcon(playPauseBtn, isThisRunning ? "pause" : "play");
-    playPauseBtn.createSpan({ text: isThisRunning ? "Pause" : "Start" });
-    playPauseBtn.addEventListener("click", () => {
-      void this.toggleActiveTaskTimer();
-    });
-
-    const resetBtn = timerControls.createEl("button", {
-      cls: "ptf-btn ptf-btn-ghost",
-      attr: { "aria-label": "Reset task own timer" },
-    });
-    setIcon(resetBtn, "rotate-ccw");
-    resetBtn.createSpan({ text: "Reset" });
-    resetBtn.addEventListener("click", () => {
-      if (!this.parsedTree) return;
-      this.timerService.reset(activeTask, this.parsedTree.roots);
-      void this.persistTree();
-      this.render();
-    });
+      const nextBtn = stepper.createEl("button", {
+        cls: "ptf-icon-btn",
+        attr: { "aria-label": "Next sibling" },
+      });
+      setIcon(nextBtn, "chevron-right");
+      nextBtn.disabled = currentIndex === -1 || currentIndex >= siblings.length - 1;
+      nextBtn.addEventListener("click", () => {
+        if (currentIndex >= 0 && currentIndex < siblings.length - 1) {
+          void this.focusTask(siblings[currentIndex + 1].id, "next");
+        }
+      });
+    }
   }
 
   private updateTimerDisplay(): void {
@@ -467,76 +590,105 @@ export class TaskFocusView extends ItemView {
     const ownSec = this.timerService.getDisplayOwnSeconds(activeTask);
 
     this.timerValueEl.setText(TaskTreeUtils.formatDurationHMS(totalSec));
-    if (activeTask.children.length > 0) {
-      this.timerOwnEl.setText(`Direct: ${TaskTreeUtils.formatDurationHMS(ownSec)} · Rolled up`);
+    if (activeTask.children.length > 0 && totalSec !== ownSec) {
+      this.timerOwnEl.setText(`direct ${TaskTreeUtils.formatDurationCompact(ownSec)}`);
       this.timerOwnEl.show();
     } else {
       this.timerOwnEl.hide();
     }
   }
 
-  private renderSubtasksSection(container: HTMLElement, activeTask: TaskNode): void {
-    const section = container.createDiv({ cls: "ptf-section" });
-    const header = section.createDiv({ cls: "ptf-section-header" });
-    header.createEl("h3", { text: `Subtasks (${activeTask.children.length})` });
+  private renderSubtasksSection(stage: HTMLElement, activeTask: TaskNode): void {
+    const section = stage.createDiv({ cls: "ptf-subtasks-section" });
 
-    const list = section.createDiv({ cls: "ptf-subtasks-list" });
-    if (activeTask.children.length === 0) {
-      list.createEl("p", {
-        text: "No subtasks yet. Add one below to break this task down.",
-        cls: "ptf-muted-hint",
-      });
-    } else {
+    if (activeTask.children.length > 0) {
+      const list = section.createDiv({ cls: "ptf-subtasks-tree" });
+
       for (const child of activeTask.children) {
-        const row = list.createDiv({ cls: "ptf-subtask-row" });
+        const card = list.createDiv({
+          cls: `ptf-subtask-card ${child.completed ? "is-completed" : ""}`,
+        });
 
-        const checkBtn = row.createEl("button", {
-          cls: `ptf-subtask-check ${child.completed ? "is-completed" : ""}`,
+        // Checkbox button (stops propagation so clicking it only checks/unchecks)
+        const checkBtn = card.createEl("button", {
+          cls: `ptf-subtask-checkbox ${child.completed ? "is-checked" : ""}`,
           attr: { "aria-label": "Toggle subtask completion" },
         });
-        setIcon(checkBtn, child.completed ? "check-square" : "square");
-        checkBtn.addEventListener("click", () => {
+        if (child.completed) {
+          setIcon(checkBtn, "check");
+        }
+        checkBtn.addEventListener("click", (evt: MouseEvent) => {
+          evt.stopPropagation();
           void this.toggleCompletion(child);
         });
 
-        const textEl = row.createSpan({
+        // Main clickable body -> drills down into this subtask
+        const body = card.createDiv({ cls: "ptf-subtask-body" });
+        const title = body.createSpan({
           text: child.text,
-          cls: `ptf-subtask-text ${child.completed ? "is-completed" : ""}`,
+          cls: "ptf-subtask-title",
         });
-        textEl.addEventListener("click", () => {
-          void this.focusTask(child.id);
-        });
+        title.setAttribute("dir", "auto");
 
+        // Nested children preview badges
+        if (child.children.length > 0) {
+          const metaRow = body.createDiv({ cls: "ptf-subtask-meta" });
+          const { total, completed } = TaskTreeUtils.countDescendants(child);
+          const subBadge = metaRow.createSpan({ cls: "ptf-subtask-badge" });
+          const branchIcon = subBadge.createSpan({ cls: "ptf-icon-inline" });
+          setIcon(branchIcon, "git-branch");
+          subBadge.createSpan({ text: `${completed}/${total} nested` });
+
+          // Show up to 2 direct grandchildren as subtle indented hints
+          const previewItems = child.children.slice(0, 2);
+          for (const grand of previewItems) {
+            const hint = body.createDiv({
+              cls: `ptf-grandchild-hint ${grand.completed ? "is-completed" : ""}`,
+            });
+            hint.setAttribute("dir", "auto");
+            hint.createSpan({ text: "└", cls: "ptf-grandchild-branch" });
+            hint.createSpan({ text: grand.text });
+          }
+          if (child.children.length > 2) {
+            body.createDiv({
+              text: `+${child.children.length - 2} more...`,
+              cls: "ptf-grandchild-more",
+            });
+          }
+        }
+
+        const right = card.createDiv({ cls: "ptf-subtask-right" });
         const childTime = this.timerService.getDisplayTotalSeconds(child);
         if (childTime > 0) {
-          row.createSpan({
-            text: TaskTreeUtils.formatDurationHMS(childTime),
-            cls: "ptf-subtask-time",
+          right.createSpan({
+            text: TaskTreeUtils.formatDurationCompact(childTime),
+            cls: "ptf-subtask-time-pill",
           });
         }
 
-        const focusBtn = row.createEl("button", {
-          cls: "ptf-btn ptf-btn-focus-child",
-          attr: { "aria-label": `Focus on ${child.text}` },
+        const drillIcon = right.createSpan({
+          cls: "ptf-subtask-drill-arrow",
+          attr: { "aria-label": "Focus on subtask" },
         });
-        setIcon(focusBtn, "crosshair");
-        focusBtn.createSpan({ text: "Focus" });
-        focusBtn.addEventListener("click", () => {
-          void this.focusTask(child.id);
+        setIcon(drillIcon, "arrow-right");
+
+        card.addEventListener("click", () => {
+          void this.focusTask(child.id, "drill-down");
         });
       }
     }
 
-    const addForm = section.createDiv({ cls: "ptf-add-row" });
-    const input = addForm.createEl("input", {
+    // Sleek inline quick-add bar
+    const addBar = section.createDiv({ cls: "ptf-quick-add" });
+    const plusIcon = addBar.createSpan({ cls: "ptf-quick-add-icon" });
+    setIcon(plusIcon, "plus");
+
+    const input = addBar.createEl("input", {
       type: "text",
-      placeholder: "Add a subtask...",
-      cls: "ptf-input",
+      placeholder: "Add a subtask and press Enter...",
+      cls: "ptf-quick-add-input",
     });
-    const addBtn = addForm.createEl("button", {
-      text: "Add",
-      cls: "ptf-btn ptf-btn-primary",
-    });
+    input.setAttribute("dir", "auto");
 
     const submitSubtask = async (): Promise<void> => {
       const value = input.value.trim();
@@ -560,10 +712,10 @@ export class TaskFocusView extends ItemView {
       TaskTreeUtils.assignIds(this.parsedTree.roots);
       this.timerService.recalculateRollups(this.parsedTree.roots);
       await this.persistTree();
+      this.pendingTransition = "none";
       this.render();
     };
 
-    addBtn.addEventListener("click", () => void submitSubtask());
     input.addEventListener("keydown", (evt: KeyboardEvent) => {
       if (evt.key === "Enter") {
         void submitSubtask();
@@ -571,32 +723,50 @@ export class TaskFocusView extends ItemView {
     });
   }
 
-  private renderCommentsSection(container: HTMLElement, activeTask: TaskNode): void {
-    const section = container.createDiv({ cls: "ptf-section" });
-    const header = section.createDiv({ cls: "ptf-section-header" });
-    header.createEl("h3", { text: `Notes & Comments (${activeTask.comments.length})` });
+  private renderCommentsSection(stage: HTMLElement, activeTask: TaskNode): void {
+    const section = stage.createDiv({ cls: "ptf-notes-section" });
 
-    const list = section.createDiv({ cls: "ptf-comments-list" });
-    if (activeTask.comments.length === 0) {
-      list.createEl("p", {
-        text: "No notes for this task yet.",
-        cls: "ptf-muted-hint",
-      });
-    } else {
+    const toggleHeader = section.createEl("button", {
+      cls: "ptf-notes-toggle",
+    });
+    const chevron = toggleHeader.createSpan({ cls: "ptf-icon-inline" });
+    setIcon(chevron, this.isNotesExpanded ? "chevron-down" : "chevron-right");
+    toggleHeader.createSpan({
+      text:
+        activeTask.comments.length > 0
+          ? `Notes (${activeTask.comments.length})`
+          : "Add a note",
+    });
+
+    toggleHeader.addEventListener("click", () => {
+      this.isNotesExpanded = !this.isNotesExpanded;
+      this.pendingTransition = "none";
+      this.render();
+    });
+
+    if (!this.isNotesExpanded) {
+      return;
+    }
+
+    const body = section.createDiv({ cls: "ptf-notes-body" });
+
+    if (activeTask.comments.length > 0) {
+      const list = body.createDiv({ cls: "ptf-comments-list" });
       activeTask.comments.forEach((comment, index) => {
         const row = list.createDiv({ cls: "ptf-comment-row" });
         const textEl = row.createSpan({ text: comment, cls: "ptf-comment-text" });
+        textEl.setAttribute("dir", "auto");
 
         const actions = row.createDiv({ cls: "ptf-comment-actions" });
         const editBtn = actions.createEl("button", {
-          cls: "ptf-btn ptf-btn-icon",
-          attr: { "aria-label": "Edit comment" },
+          cls: "ptf-icon-btn",
+          attr: { "aria-label": "Edit note" },
         });
         setIcon(editBtn, "pencil");
 
         const deleteBtn = actions.createEl("button", {
-          cls: "ptf-btn ptf-btn-icon",
-          attr: { "aria-label": "Delete comment" },
+          cls: "ptf-icon-btn",
+          attr: { "aria-label": "Delete note" },
         });
         setIcon(deleteBtn, "trash-2");
 
@@ -605,12 +775,9 @@ export class TaskFocusView extends ItemView {
           const editInput = row.createEl("input", {
             type: "text",
             value: comment,
-            cls: "ptf-input",
+            cls: "ptf-inline-edit-input",
           });
-          const saveBtn = row.createEl("button", {
-            text: "Save",
-            cls: "ptf-btn ptf-btn-primary",
-          });
+          editInput.setAttribute("dir", "auto");
 
           const saveEdit = async (): Promise<void> => {
             const updated = editInput.value.trim();
@@ -618,46 +785,51 @@ export class TaskFocusView extends ItemView {
               activeTask.comments[index] = updated;
               await this.persistTree();
             }
+            this.pendingTransition = "none";
             this.render();
           };
 
-          saveBtn.addEventListener("click", () => void saveEdit());
           editInput.addEventListener("keydown", (evt: KeyboardEvent) => {
             if (evt.key === "Enter") void saveEdit();
-            if (evt.key === "Escape") this.render();
+            if (evt.key === "Escape") {
+              this.pendingTransition = "none";
+              this.render();
+            }
           });
+          editInput.addEventListener("blur", () => void saveEdit());
           editInput.focus();
         });
 
         deleteBtn.addEventListener("click", () => {
           activeTask.comments.splice(index, 1);
-          void this.persistTree().then(() => this.render());
+          void this.persistTree().then(() => {
+            this.pendingTransition = "none";
+            this.render();
+          });
         });
-
-        void textEl;
       });
     }
 
-    const addForm = section.createDiv({ cls: "ptf-add-row" });
-    const input = addForm.createEl("input", {
+    const addBar = body.createDiv({ cls: "ptf-quick-add ptf-quick-add-note" });
+    const noteIcon = addBar.createSpan({ cls: "ptf-quick-add-icon" });
+    setIcon(noteIcon, "message-square-plus");
+
+    const input = addBar.createEl("input", {
       type: "text",
-      placeholder: "Add a note or comment...",
-      cls: "ptf-input",
+      placeholder: "Write a note and press Enter...",
+      cls: "ptf-quick-add-input",
     });
-    const addBtn = addForm.createEl("button", {
-      text: "Add Note",
-      cls: "ptf-btn ptf-btn-secondary",
-    });
+    input.setAttribute("dir", "auto");
 
     const submitComment = async (): Promise<void> => {
       const value = input.value.trim();
       if (!value) return;
       activeTask.comments.push(value);
       await this.persistTree();
+      this.pendingTransition = "none";
       this.render();
     };
 
-    addBtn.addEventListener("click", () => void submitComment());
     input.addEventListener("keydown", (evt: KeyboardEvent) => {
       if (evt.key === "Enter") {
         void submitComment();
@@ -665,10 +837,23 @@ export class TaskFocusView extends ItemView {
     });
   }
 
+  private renderEmptyState(
+    container: HTMLElement,
+    title: string,
+    description: string
+  ): void {
+    const empty = container.createDiv({ cls: "ptf-empty-state" });
+    const iconEl = empty.createDiv({ cls: "ptf-empty-icon" });
+    setIcon(iconEl, "target");
+    empty.createEl("h3", { text: title });
+    empty.createEl("p", { text: description });
+  }
+
   private async toggleCompletion(task: TaskNode): Promise<void> {
     task.isCheckbox = true;
     task.completed = !task.completed;
     await this.persistTree();
+    this.pendingTransition = "none";
     this.render();
   }
 }

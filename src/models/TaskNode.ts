@@ -72,6 +72,20 @@ export class TaskTreeUtils {
     return node.parent ? node.parent.children : roots;
   }
 
+  static countDescendants(node: TaskNode): { total: number; completed: number } {
+    let total = 0;
+    let completed = 0;
+    const walk = (children: TaskNode[]): void => {
+      for (const child of children) {
+        total += 1;
+        if (child.completed) completed += 1;
+        walk(child.children);
+      }
+    };
+    walk(node.children);
+    return { total, completed };
+  }
+
   static flatten(roots: TaskNode[]): TaskNode[] {
     const result: TaskNode[] = [];
     const walk = (nodes: TaskNode[]): void => {

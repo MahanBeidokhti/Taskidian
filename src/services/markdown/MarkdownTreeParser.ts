@@ -7,6 +7,7 @@ interface IndentStackEntry {
 }
 
 const HEADING_REGEX = /^(#{1,6})\s+(.+?)\s*#*\s*$/;
+const HORIZONTAL_RULE_REGEX = /^\s*(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/;
 const LIST_ITEM_REGEX = /^([ \t]*)([-*+])\s+(?:\[([ xX])\]\s+)?(.*)$/;
 const EMOJI_TIME_REGEX = /\[⏱\uFE0F?\s*(\d{1,3}):(\d{2}):(\d{2})\]/g;
 const DATAVIEW_TIME_REGEX = /\[time::\s*([^\]]+)\]/gi;
@@ -19,7 +20,18 @@ export class MarkdownTreeParser {
     let headingLineIndex = -1;
     let headingLevel = 0;
 
-    for (let i = 0; i < lines.length; i++) {
+    // Skip YAML frontmatter if present
+    let scanStart = 0;
+    if (lines.length > 0 && lines[0].trim() === "---") {
+      for (let i = 1; i < lines.length; i++) {
+        if (lines[i].trim() === "---") {
+          scanStart = i + 1;
+          break;
+        }
+      }
+    }
+
+    for (let i = scanStart; i < lines.length; i++) {
       const line = lines[i];
       const headingMatch = HEADING_REGEX.exec(line);
       if (headingMatch) {
@@ -29,7 +41,7 @@ export class MarkdownTreeParser {
           headingLevel = headingMatch[1].length;
           break;
         }
-      } else if (line.trim() === normalizedTarget) {
+      } else if (this.normalizeHeadingText(line) === normalizedTarget) {
         headingLineIndex = i;
         headingLevel = 0;
         break;
@@ -61,6 +73,11 @@ export class MarkdownTreeParser {
 
       if (trimmed.length === 0) {
         continue;
+      }
+
+      // Hard safety guard: never parse a horizontal rule as a list item
+      if (HORIZONTAL_RULE_REGEX.test(line)) {
+        break;
       }
 
       const commentParsed = this.tryParseCommentLine(line, settings.commentPrefix, stack);
@@ -122,6 +139,9 @@ export class MarkdownTreeParser {
         if (lineIndentWidth > currentEntry.indentWidth) {
           currentEntry.node.comments.push(trimmed);
           listEndLineIndex = i + 1;
+        } else {
+          // Non-indented, non-list content marks the end of the task section
+          break;
         }
       }
     }
@@ -144,7 +164,10 @@ export class MarkdownTreeParser {
   }
 
   private normalizeHeadingText(raw: string): string {
-    return raw.replace(/^#{1,6}\s+/, "").trim();
+    return raw
+      .replace(/^#{1,6}\s+/, "")
+      .replace(/\uFE0F/g, "")
+      .trim();
   }
 
   private findSectionEndIndex(
@@ -156,6 +179,13 @@ export class MarkdownTreeParser {
 
     for (let i = headingLineIndex + 1; i < lines.length; i++) {
       const line = lines[i];
+
+      // Strictly stop at any horizontal rule (---, ***, ___)
+      if (HORIZONTAL_RULE_REGEX.test(line)) {
+        return i;
+      }
+
+      // Stop at any Markdown heading of same/higher level (or any heading if target was plain text)
       const headingMatch = HEADING_REGEX.exec(line);
       if (headingMatch) {
         const nextLevel = headingMatch[1].length;
@@ -166,8 +196,9 @@ export class MarkdownTreeParser {
 
       if (LIST_ITEM_REGEX.test(line)) {
         seenListItem = true;
-      } else if (headingLevel === 0 && seenListItem) {
+      } else if (seenListItem) {
         const trimmed = line.trim();
+        // A top-level non-list line (e.g., another plain-text section header) terminates the list
         if (trimmed.length > 0 && this.leadingWhitespace(line).length === 0) {
           return i;
         }

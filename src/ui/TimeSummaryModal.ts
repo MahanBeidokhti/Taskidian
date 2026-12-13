@@ -63,18 +63,19 @@ export class TimeSummaryModal extends Modal {
     const row = container.createDiv({
       cls: `ptf-summary-row ${depth === 0 ? "is-root" : ""}`,
     });
-    row.style.paddingLeft = `${depth * 18 + 8}px`;
+    row.style.paddingLeft = `${depth * 20 + 10}px`;
 
     const left = row.createDiv({ cls: "ptf-summary-row-left" });
     if (node.completed) {
       left.addClass("is-completed");
     }
-    left.createSpan({ text: node.text, cls: "ptf-summary-task-name" });
+    const nameEl = left.createSpan({ text: node.text, cls: "ptf-summary-task-name" });
+    nameEl.setAttribute("dir", "auto");
 
     const right = row.createDiv({ cls: "ptf-summary-row-right" });
     if (node.children.length > 0 && ownSec > 0 && ownSec !== totalSec) {
       right.createSpan({
-        text: `Own: ${TaskTreeUtils.formatDurationHMS(ownSec)}`,
+        text: `Direct ${TaskTreeUtils.formatDurationHMS(ownSec)}`,
         cls: "ptf-summary-own-badge",
       });
     }
