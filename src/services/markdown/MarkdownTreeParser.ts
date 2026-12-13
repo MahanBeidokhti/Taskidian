@@ -20,7 +20,6 @@ export class MarkdownTreeParser {
     let headingLineIndex = -1;
     let headingLevel = 0;
 
-    // Skip YAML frontmatter if present
     let scanStart = 0;
     if (lines.length > 0 && lines[0].trim() === "---") {
       for (let i = 1; i < lines.length; i++) {
@@ -75,7 +74,6 @@ export class MarkdownTreeParser {
         continue;
       }
 
-      // Hard safety guard: never parse a horizontal rule as a list item
       if (HORIZONTAL_RULE_REGEX.test(line)) {
         break;
       }
@@ -110,15 +108,15 @@ export class MarkdownTreeParser {
         }
 
         const parent = stack.length > 0 ? stack[stack.length - 1].node : null;
-        const { cleanText, ownSeconds } = this.extractTimeMetadata(rawContent);
+        const { cleanText, parsedSeconds } = this.extractTimeMetadata(rawContent);
 
         const node: TaskNode = {
           id: "",
           text: cleanText,
           completed: checkboxState ? checkboxState.toLowerCase() === "x" : false,
           isCheckbox: checkboxState !== undefined,
-          ownSeconds,
-          totalSeconds: ownSeconds,
+          ownSeconds: parsedSeconds,
+          totalSeconds: parsedSeconds,
           comments: [],
           children: [],
           parent,
@@ -140,7 +138,6 @@ export class MarkdownTreeParser {
           currentEntry.node.comments.push(trimmed);
           listEndLineIndex = i + 1;
         } else {
-          // Non-indented, non-list content marks the end of the task section
           break;
         }
       }
@@ -152,6 +149,7 @@ export class MarkdownTreeParser {
     }
 
     TaskTreeUtils.assignIds(roots);
+    this.reconcileHierarchyTimes(roots);
 
     return {
       foundHeading: true,
@@ -161,6 +159,37 @@ export class MarkdownTreeParser {
       detectedIndentUnit: detectedIndentUnit || "  ",
       roots,
     };
+  }
+
+  /**
+   * Reconciles parsed Markdown time tags (which represent rolled-up totalSeconds)
+   * with children sums so ownSeconds is derived without double-counting, and every
+   * parent's totalSeconds is guaranteed to be at least the sum of its children.
+   */
+  private reconcileHierarchyTimes(roots: TaskNode[]): void {
+    const walk = (node: TaskNode): number => {
+      let childrenSum = 0;
+      for (const child of node.children) {
+        childrenSum += walk(child);
+      }
+
+      const parsedTotal = node.totalSeconds;
+      if (node.children.length === 0) {
+        node.ownSeconds = parsedTotal;
+        node.totalSeconds = parsedTotal;
+      } else if (parsedTotal >= childrenSum) {
+        node.ownSeconds = parsedTotal - childrenSum;
+        node.totalSeconds = parsedTotal;
+      } else {
+        node.ownSeconds = 0;
+        node.totalSeconds = childrenSum;
+      }
+      return node.totalSeconds;
+    };
+
+    for (const root of roots) {
+      walk(root);
+    }
   }
 
   private normalizeHeadingText(raw: string): string {
@@ -180,12 +209,10 @@ export class MarkdownTreeParser {
     for (let i = headingLineIndex + 1; i < lines.length; i++) {
       const line = lines[i];
 
-      // Strictly stop at any horizontal rule (---, ***, ___)
       if (HORIZONTAL_RULE_REGEX.test(line)) {
         return i;
       }
 
-      // Stop at any Markdown heading of same/higher level (or any heading if target was plain text)
       const headingMatch = HEADING_REGEX.exec(line);
       if (headingMatch) {
         const nextLevel = headingMatch[1].length;
@@ -198,7 +225,6 @@ export class MarkdownTreeParser {
         seenListItem = true;
       } else if (seenListItem) {
         const trimmed = line.trim();
-        // A top-level non-list line (e.g., another plain-text section header) terminates the list
         if (trimmed.length > 0 && this.leadingWhitespace(line).length === 0) {
           return i;
         }
@@ -238,7 +264,7 @@ export class MarkdownTreeParser {
     return null;
   }
 
-  private extractTimeMetadata(rawText: string): { cleanText: string; ownSeconds: number } {
+  private extractTimeMetadata(rawText: string): { cleanText: string; parsedSeconds: number } {
     let totalSeconds = 0;
     let workingText = rawText;
 
@@ -256,7 +282,7 @@ export class MarkdownTreeParser {
     });
 
     const cleanText = workingText.replace(/\s{2,}/g, " ").trim();
-    return { cleanText, ownSeconds: totalSeconds };
+    return { cleanText, parsedSeconds: totalSeconds };
   }
 
   private parseDurationExpression(expr: string): number {

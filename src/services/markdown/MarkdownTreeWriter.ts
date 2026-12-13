@@ -7,13 +7,14 @@ export class MarkdownTreeWriter {
     indentUnit: string,
     settings: ProjectTaskFocusSettings
   ): string[] {
+    this.ensureRollups(roots);
     const lines: string[] = [];
 
     const writeNode = (node: TaskNode, parentIndent: string, isRoot: boolean): void => {
       const indent = node.rawIndent || (isRoot ? "" : `${parentIndent}${indentUnit}`);
       const checkboxPart = node.isCheckbox ? (node.completed ? "[x] " : "[ ] ") : "";
       const timePart =
-        node.ownSeconds > 0 ? ` ${this.formatTimeTag(node.ownSeconds, settings)}` : "";
+        node.totalSeconds > 0 ? ` ${this.formatTimeTag(node.totalSeconds, settings)}` : "";
 
       lines.push(`${indent}${node.bulletMarker} ${checkboxPart}${node.text}${timePart}`);
 
@@ -58,6 +59,21 @@ export class MarkdownTreeWriter {
     const after = lines.slice(parsed.listEndLineIndex);
 
     return [...before, ...serializedLines, ...after].join(lineEnding);
+  }
+
+  private ensureRollups(roots: TaskNode[]): void {
+    const compute = (node: TaskNode): number => {
+      let childrenTotal = 0;
+      for (const child of node.children) {
+        childrenTotal += compute(child);
+      }
+      node.totalSeconds = node.ownSeconds + childrenTotal;
+      return node.totalSeconds;
+    };
+
+    for (const root of roots) {
+      compute(root);
+    }
   }
 
   private formatTimeTag(seconds: number, settings: ProjectTaskFocusSettings): string {
