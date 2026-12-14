@@ -1,197 +1,241 @@
-import { TaskNode, TaskTreeUtils } from "../../models/TaskNode";
-import { ITimeTrackerService, TimerSnapshot } from "./ITimeTrackerService";
+import { App, Notice, TFile } from "obsidian";
+import { PluginSettings } from "../../models/PluginSettings";
+import { TaskNode, findNodeById, formatDuration } from "../../models/TaskNode";
+import { ITaskRepository } from "../repository/ITaskRepository";
+import {
+  ActiveTimerSnapshot,
+  ITimeTrackerService,
+  TimerChangeListener,
+  TimerStopResult,
+} from "./ITimeTrackerService";
+
+interface RunningSession {
+  file: TFile;
+  filePath: string;
+  taskId: string;
+  taskTitle: string;
+  startedAtMs: number;
+}
 
 export class TimeTrackerService implements ITimeTrackerService {
-  private activeTaskId: string | null = null;
-  private isRunning = false;
-  private startedAtMs: number | null = null;
-  private accumulatedUnsavedSeconds = 0;
+  private readonly app: App;
+  private readonly repository: ITaskRepository;
+  private readonly getSettings: () => PluginSettings;
+  private readonly listeners = new Set<TimerChangeListener>();
 
-  private tickTimerId: number | null = null;
-  private autoSaveTimerId: number | null = null;
-  private autoSaveIntervalSeconds: number;
+  private activeSession: RunningSession | null = null;
+  private tickIntervalId: number | null = null;
+  private pendingPause: Promise<TimerStopResult> | null = null;
 
-  private readonly tickListeners = new Set<(snapshot: TimerSnapshot) => void>();
-  private readonly autoSaveListeners = new Set<() => void>();
-
-  constructor(autoSaveIntervalSeconds: number) {
-    this.autoSaveIntervalSeconds = Math.max(5, autoSaveIntervalSeconds);
+  constructor(
+    app: App,
+    repository: ITaskRepository,
+    getSettings: () => PluginSettings
+  ) {
+    this.app = app;
+    this.repository = repository;
+    this.getSettings = getSettings;
   }
 
-  getSnapshot(): TimerSnapshot {
+  public getSnapshot(): ActiveTimerSnapshot | null {
+    if (!this.activeSession) return null;
     return {
-      activeTaskId: this.activeTaskId,
-      isRunning: this.isRunning,
-      unsavedSeconds: this.computeUnsavedSeconds(),
+      filePath: this.activeSession.filePath,
+      taskId: this.activeSession.taskId,
+      taskTitle: this.activeSession.taskTitle,
+      startedAtMs: this.activeSession.startedAtMs,
+      elapsedSeconds: this.computeElapsedSeconds(this.activeSession.startedAtMs),
     };
   }
 
-  start(taskId: string): void {
-    if (this.isRunning && this.activeTaskId === taskId) {
-      return;
-    }
-
-    if (this.activeTaskId !== taskId) {
-      this.accumulatedUnsavedSeconds = 0;
-    }
-
-    this.activeTaskId = taskId;
-    this.isRunning = true;
-    this.startedAtMs = Date.now();
-
-    this.ensureIntervals();
-    this.emitTick();
+  public isTracking(filePath: string, taskId: string): boolean {
+    return (
+      this.activeSession !== null &&
+      this.activeSession.filePath === filePath &&
+      this.activeSession.taskId === taskId
+    );
   }
 
-  pause(): number {
-    if (!this.isRunning) {
-      return this.accumulatedUnsavedSeconds;
-    }
-
-    this.accumulatedUnsavedSeconds = this.computeUnsavedSeconds();
-    this.isRunning = false;
-    this.startedAtMs = null;
-    this.clearIntervals();
-    this.emitTick();
-
-    return this.accumulatedUnsavedSeconds;
-  }
-
-  reset(task: TaskNode, roots: TaskNode[]): void {
-    if (this.activeTaskId === task.id) {
-      this.isRunning = false;
-      this.startedAtMs = null;
-      this.accumulatedUnsavedSeconds = 0;
-      this.clearIntervals();
-    }
-    task.ownSeconds = 0;
-    this.recalculateRollups(roots);
-    this.emitTick();
-  }
-
-  flushToTask(task: TaskNode, roots: TaskNode[]): number {
-    if (this.activeTaskId !== task.id) {
+  public getLiveElapsedForTask(filePath: string, taskId: string): number {
+    if (!this.isTracking(filePath, taskId) || !this.activeSession) {
       return 0;
     }
-
-    const elapsed = this.computeUnsavedSeconds();
-    if (elapsed <= 0) {
-      return 0;
-    }
-
-    task.ownSeconds += elapsed;
-    this.accumulatedUnsavedSeconds = 0;
-    if (this.isRunning) {
-      this.startedAtMs = Date.now();
-    }
-
-    this.recalculateRollups(roots);
-    this.emitTick();
-    return elapsed;
+    return this.computeElapsedSeconds(this.activeSession.startedAtMs);
   }
 
-  recalculateRollups(roots: TaskNode[]): void {
-    const computeNodeTotal = (node: TaskNode): number => {
-      let childrenTotal = 0;
-      for (const child of node.children) {
-        childrenTotal += computeNodeTotal(child);
+  public getLiveDeltaForSubtree(filePath: string, nodeId: string): number {
+    if (!this.activeSession || this.activeSession.filePath !== filePath) {
+      return 0;
+    }
+    const activeId = this.activeSession.taskId;
+    if (activeId === nodeId || activeId.startsWith(`${nodeId}/`)) {
+      return this.computeElapsedSeconds(this.activeSession.startedAtMs);
+    }
+    return 0;
+  }
+
+  public async start(
+    file: TFile,
+    taskId: string,
+    taskTitle: string
+  ): Promise<TimerStopResult | null> {
+    let previousResult: TimerStopResult | null = null;
+    if (this.activeSession !== null) {
+      previousResult = await this.pause();
+    }
+
+    this.activeSession = {
+      file,
+      filePath: file.path,
+      taskId,
+      taskTitle,
+      startedAtMs: Date.now(),
+    };
+
+    this.startTickLoop();
+    this.notifyListeners();
+    return previousResult;
+  }
+
+  public async pause(): Promise<TimerStopResult> {
+    if (this.pendingPause) {
+      return this.pendingPause;
+    }
+
+    const session = this.activeSession;
+    if (!session) {
+      return {
+        saved: false,
+        discarded: false,
+        elapsedSeconds: 0,
+        filePath: null,
+        taskId: null,
+      };
+    }
+
+    // Clear active state immediately to prevent double-flushes from concurrent callers.
+    this.activeSession = null;
+    this.stopTickLoop();
+    this.notifyListeners();
+
+    const elapsedSeconds = this.computeElapsedSeconds(session.startedAtMs);
+    const minSeconds = Math.max(0, Math.floor(this.getSettings().minSessionSeconds));
+
+    if (elapsedSeconds < minSeconds) {
+      new Notice(
+        `Session under ${minSeconds}s (${elapsedSeconds}s) discarded — not saved.`,
+        3500
+      );
+      return {
+        saved: false,
+        discarded: true,
+        elapsedSeconds,
+        filePath: session.filePath,
+        taskId: session.taskId,
+      };
+    }
+
+    const flushPromise = this.flushSessionToFile(session, elapsedSeconds);
+    this.pendingPause = flushPromise;
+    try {
+      return await flushPromise;
+    } finally {
+      this.pendingPause = null;
+    }
+  }
+
+  public async toggle(
+    file: TFile,
+    taskId: string,
+    taskTitle: string
+  ): Promise<TimerStopResult | null> {
+    if (this.isTracking(file.path, taskId)) {
+      return this.pause();
+    }
+    return this.start(file, taskId, taskTitle);
+  }
+
+  public subscribe(listener: TimerChangeListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  public async dispose(): Promise<void> {
+    if (this.activeSession) {
+      await this.pause();
+    }
+    this.stopTickLoop();
+    this.listeners.clear();
+  }
+
+  private async flushSessionToFile(
+    session: RunningSession,
+    elapsedSeconds: number
+  ): Promise<TimerStopResult> {
+    const abstractFile = this.app.vault.getAbstractFileByPath(session.filePath);
+    const targetFile = abstractFile instanceof TFile ? abstractFile : session.file;
+
+    let applied = false;
+    await this.repository.mutateTaskTree(targetFile, (parsed) => {
+      const target =
+        findNodeById(parsed.roots, session.taskId) ??
+        this.findByTitleFallback(parsed.roots, session.taskTitle);
+      if (!target) {
+        return false;
       }
-      node.totalSeconds = node.ownSeconds + childrenTotal;
-      return node.totalSeconds;
+      target.ownSeconds += elapsedSeconds;
+      applied = true;
+      return true;
+    });
+
+    if (applied) {
+      new Notice(
+        `Saved +${formatDuration(elapsedSeconds)} to "${session.taskTitle}"`,
+        2500
+      );
+    }
+
+    return {
+      saved: applied,
+      discarded: !applied,
+      elapsedSeconds,
+      filePath: session.filePath,
+      taskId: session.taskId,
     };
+  }
 
-    for (const root of roots) {
-      computeNodeTotal(root);
+  private findByTitleFallback(roots: TaskNode[], title: string): TaskNode | null {
+    for (const node of roots) {
+      if (node.title === title) return node;
+      const found = this.findByTitleFallback(node.children, title);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  private computeElapsedSeconds(startedAtMs: number): number {
+    return Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000));
+  }
+
+  private startTickLoop(): void {
+    this.stopTickLoop();
+    this.tickIntervalId = window.setInterval(() => {
+      this.notifyListeners();
+    }, 1000);
+  }
+
+  private stopTickLoop(): void {
+    if (this.tickIntervalId !== null) {
+      window.clearInterval(this.tickIntervalId);
+      this.tickIntervalId = null;
     }
   }
 
-  getDisplayTotalSeconds(task: TaskNode): number {
-    return task.totalSeconds + this.getPendingSecondsForAncestorOrSelf(task);
-  }
-
-  getDisplayOwnSeconds(task: TaskNode): number {
-    if (this.activeTaskId === task.id) {
-      return task.ownSeconds + this.computeUnsavedSeconds();
-    }
-    return task.ownSeconds;
-  }
-
-  setAutoSaveInterval(seconds: number): void {
-    this.autoSaveIntervalSeconds = Math.max(5, seconds);
-    if (this.isRunning) {
-      this.clearIntervals();
-      this.ensureIntervals();
-    }
-  }
-
-  onTick(listener: (snapshot: TimerSnapshot) => void): () => void {
-    this.tickListeners.add(listener);
-    return () => this.tickListeners.delete(listener);
-  }
-
-  onAutoSave(listener: () => void): () => void {
-    this.autoSaveListeners.add(listener);
-    return () => this.autoSaveListeners.delete(listener);
-  }
-
-  destroy(): void {
-    this.clearIntervals();
-    this.tickListeners.clear();
-    this.autoSaveListeners.clear();
-  }
-
-  private getPendingSecondsForAncestorOrSelf(task: TaskNode): number {
-    if (!this.activeTaskId) {
-      return 0;
-    }
-    const unsaved = this.computeUnsavedSeconds();
-    if (unsaved === 0) {
-      return 0;
-    }
-    if (task.id === this.activeTaskId) {
-      return unsaved;
-    }
-    const isDescendantRunning = TaskTreeUtils.findById(task.children, this.activeTaskId) !== null;
-    return isDescendantRunning ? unsaved : 0;
-  }
-
-  private computeUnsavedSeconds(): number {
-    if (!this.isRunning || this.startedAtMs === null) {
-      return this.accumulatedUnsavedSeconds;
-    }
-    const delta = Math.floor((Date.now() - this.startedAtMs) / 1000);
-    return this.accumulatedUnsavedSeconds + Math.max(0, delta);
-  }
-
-  private ensureIntervals(): void {
-    if (this.tickTimerId === null) {
-      this.tickTimerId = window.setInterval(() => {
-        this.emitTick();
-      }, 1000);
-    }
-    if (this.autoSaveTimerId === null) {
-      this.autoSaveTimerId = window.setInterval(() => {
-        for (const listener of this.autoSaveListeners) {
-          listener();
-        }
-      }, this.autoSaveIntervalSeconds * 1000);
-    }
-  }
-
-  private clearIntervals(): void {
-    if (this.tickTimerId !== null) {
-      window.clearInterval(this.tickTimerId);
-      this.tickTimerId = null;
-    }
-    if (this.autoSaveTimerId !== null) {
-      window.clearInterval(this.autoSaveTimerId);
-      this.autoSaveTimerId = null;
-    }
-  }
-
-  private emitTick(): void {
+  private notifyListeners(): void {
     const snapshot = this.getSnapshot();
-    for (const listener of this.tickListeners) {
+    for (const listener of this.listeners) {
       listener(snapshot);
     }
   }

@@ -1,12 +1,18 @@
 import { TFile } from "obsidian";
-import { ProjectTaskFocusSettings } from "../../models/PluginSettings";
-import { ParsedTaskTree, TaskNode } from "../../models/TaskNode";
+import { ParsedTaskTree } from "../../models/TaskNode";
+
+export type TreeMutator = (parsed: ParsedTaskTree) => boolean | void;
 
 export interface ITaskRepository {
-  loadTree(file: TFile, settings: ProjectTaskFocusSettings): Promise<ParsedTaskTree>;
-  saveTree(
-    file: TFile,
-    roots: TaskNode[],
-    settings: ProjectTaskFocusSettings
-  ): Promise<void>;
+  /**
+   * Reads and parses the target heading's task tree from a file.
+   */
+  loadTaskTree(file: TFile): Promise<ParsedTaskTree>;
+
+  /**
+   * Atomically re-parses the file inside app.vault.process, applies the mutator,
+   * recalculates roll-ups, and replaces only [listStartLineIndex, listEndLineIndex).
+   * Returns the updated ParsedTaskTree.
+   */
+  mutateTaskTree(file: TFile, mutator: TreeMutator): Promise<ParsedTaskTree>;
 }

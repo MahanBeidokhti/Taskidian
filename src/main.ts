@@ -1,166 +1,232 @@
-import { MarkdownView, Notice, Plugin, TFile, WorkspaceLeaf } from "obsidian";
-import { DEFAULT_SETTINGS, ProjectTaskFocusSettings } from "./models/PluginSettings";
+import { Plugin, TFile, WorkspaceLeaf } from "obsidian";
+import { DEFAULT_SETTINGS, PluginSettings } from "./models/PluginSettings";
+import { ITimeAnalyticsService } from "./services/analytics/ITimeAnalyticsService";
+import { TimeAnalyticsService } from "./services/analytics/TimeAnalyticsService";
 import { MarkdownTreeParser } from "./services/markdown/MarkdownTreeParser";
 import { MarkdownTreeWriter } from "./services/markdown/MarkdownTreeWriter";
+import { ITaskRepository } from "./services/repository/ITaskRepository";
 import { ObsidianTaskRepository } from "./services/repository/ObsidianTaskRepository";
+import { ITimeTrackerService } from "./services/timer/ITimeTrackerService";
 import { TimeTrackerService } from "./services/timer/TimeTrackerService";
-import { ProjectTaskFocusSettingTab, SettingsHost } from "./ui/SettingsTab";
-import { TaskFocusView, VIEW_TYPE_TASK_FOCUS } from "./ui/TaskFocusView";
+import { SettingsTab } from "./ui/SettingsTab";
+import {
+  TaskFocusView,
+  VIEW_TYPE_PROJECT_TASK_FOCUS,
+} from "./ui/TaskFocusView";
+import { TimeSummaryModal } from "./ui/TimeSummaryModal";
 
-export default class ProjectTaskFocusPlugin extends Plugin implements SettingsHost {
-  settings: ProjectTaskFocusSettings = { ...DEFAULT_SETTINGS };
+export default class ProjectTaskFocusPlugin extends Plugin {
+  public settings: PluginSettings = { ...DEFAULT_SETTINGS };
 
-  private repository!: ObsidianTaskRepository;
-  private timerService!: TimeTrackerService;
+  private parser!: MarkdownTreeParser;
+  private writer!: MarkdownTreeWriter;
+  private repository!: ITaskRepository;
+  private timeTracker!: ITimeTrackerService;
+  private analyticsService!: ITimeAnalyticsService;
+  private modifyDebounceTimer: number | null = null;
 
-  async onload(): Promise<void> {
+  public async onload(): Promise<void> {
     await this.loadSettings();
 
-    const parser = new MarkdownTreeParser();
-    const writer = new MarkdownTreeWriter();
-    this.repository = new ObsidianTaskRepository(this.app, parser, writer);
-    this.timerService = new TimeTrackerService(this.settings.autoSaveIntervalSeconds);
+    const getSettings = (): PluginSettings => this.settings;
+    this.parser = new MarkdownTreeParser();
+    this.writer = new MarkdownTreeWriter();
+    this.repository = new ObsidianTaskRepository(
+      this.app,
+      getSettings,
+      this.parser,
+      this.writer
+    );
+    this.timeTracker = new TimeTrackerService(
+      this.app,
+      this.repository,
+      getSettings
+    );
+    this.analyticsService = new TimeAnalyticsService(
+      this.app,
+      getSettings,
+      this.parser
+    );
 
     this.registerView(
-      VIEW_TYPE_TASK_FOCUS,
+      VIEW_TYPE_PROJECT_TASK_FOCUS,
       (leaf: WorkspaceLeaf) =>
-        new TaskFocusView(leaf, this.repository, this.timerService, () => this.settings)
+        new TaskFocusView(leaf, {
+          repository: this.repository,
+          timeTracker: this.timeTracker,
+          analyticsService: this.analyticsService,
+          getSettings,
+        })
     );
 
     this.addRibbonIcon("target", "Open Project Task Focus", () => {
-      void this.activateFocusView();
+      void this.activateView();
     });
 
     this.addCommand({
-      id: "open-task-focus-active-file",
-      name: "Open Task Focus for Active File",
+      id: "open-project-task-focus",
+      name: "Open Project Task Focus View",
       callback: () => {
-        void this.activateFocusView();
+        void this.activateView();
       },
     });
 
     this.addCommand({
-      id: "toggle-active-task-timer",
-      name: "Toggle Active Task Timer",
+      id: "quick-switch-project-task",
+      name: "Quick Switch Task",
       callback: () => {
-        const view = this.getFocusView();
-        if (!view) {
-          new Notice("Open Project Task Focus view first.");
-          return;
+        const view = this.getActiveFocusView();
+        if (view) {
+          view.openQuickSwitcher();
+        } else {
+          void this.activateView().then((opened) => opened?.openQuickSwitcher());
         }
-        void view.toggleActiveTaskTimer();
       },
     });
 
     this.addCommand({
-      id: "show-daily-time-summary",
-      name: "Show Daily Time Summary",
+      id: "open-time-analytics",
+      name: "Open Time Analytics & Query",
       callback: () => {
-        const view = this.getFocusView();
-        if (!view) {
-          new Notice("Open Project Task Focus view first.");
-          return;
+        const view = this.getActiveFocusView();
+        if (view) {
+          view.openAnalyticsModal();
+        } else {
+          const activeFile = this.app.workspace.getActiveFile();
+          if (activeFile instanceof TFile && activeFile.extension === "md") {
+            void this.repository.loadTaskTree(activeFile).then((parsed) => {
+              new TimeSummaryModal(this.app, {
+                analyticsService: this.analyticsService,
+                activeFile,
+                activeRoots: parsed.roots,
+                onNavigateToTask: (file, taskId) => {
+                  void this.activateView().then((opened) => {
+                    if (opened) {
+                      void opened.loadFile(file, taskId, true);
+                    }
+                  });
+                },
+              }).open();
+            });
+          } else {
+            new TimeSummaryModal(this.app, {
+              analyticsService: this.analyticsService,
+              activeFile: null,
+              activeRoots: [],
+              onNavigateToTask: (file, taskId) => {
+                void this.activateView().then((opened) => {
+                  if (opened) {
+                    void opened.loadFile(file, taskId, true);
+                  }
+                });
+              },
+            }).open();
+          }
         }
-        view.openSummaryModal();
       },
     });
 
     this.addCommand({
-      id: "navigate-to-parent-task",
-      name: "Navigate to Parent Task",
+      id: "toggle-focused-task-timer",
+      name: "Start / Pause Active Task Timer",
       callback: () => {
-        const view = this.getFocusView();
-        if (!view) {
-          new Notice("Open Project Task Focus view first.");
-          return;
+        const view = this.getActiveFocusView();
+        if (view) {
+          void view.toggleFocusedTimer();
         }
-        void view.navigateToParent();
       },
     });
 
-    this.addSettingTab(new ProjectTaskFocusSettingTab(this.app, this));
+    this.addSettingTab(new SettingsTab(this.app, this));
 
     this.registerEvent(
-      this.app.workspace.on("active-leaf-change", (leaf) => {
-        if (!this.settings.followActiveNote || !leaf) {
-          return;
-        }
-        if (leaf.view instanceof MarkdownView && leaf.view.file) {
-          const focusView = this.getFocusView();
-          if (focusView) {
-            void focusView.loadFile(leaf.view.file, false);
+      this.app.workspace.on("file-open", (file: TFile | null) => {
+        if (!this.settings.autoFollowActiveNote) return;
+        if (file instanceof TFile && file.extension === "md") {
+          const view = this.getActiveFocusView();
+          if (view && view.getActiveFile()?.path !== file.path) {
+            void view.loadFile(file, undefined, true);
           }
         }
       })
     );
 
     this.registerEvent(
-      this.app.vault.on("modify", (abstractFile) => {
-        if (this.repository.isWritingInternally()) {
-          return;
+      this.app.vault.on("modify", (file) => {
+        if (!(file instanceof TFile)) return;
+        const view = this.getActiveFocusView();
+        if (!view || view.getActiveFile()?.path !== file.path) return;
+
+        if (this.modifyDebounceTimer !== null) {
+          window.clearTimeout(this.modifyDebounceTimer);
         }
-        if (abstractFile instanceof TFile && abstractFile.extension === "md") {
-          const focusView = this.getFocusView();
-          if (focusView) {
-            void focusView.handleExternalFileModify(abstractFile);
-          }
-        }
+        this.modifyDebounceTimer = window.setTimeout(() => {
+          this.modifyDebounceTimer = null;
+          void view.refreshActiveFile();
+        }, 350);
       })
     );
   }
 
-  onunload(): void {
-    this.timerService.destroy();
+  public onunload(): void {
+    if (this.modifyDebounceTimer !== null) {
+      window.clearTimeout(this.modifyDebounceTimer);
+      this.modifyDebounceTimer = null;
+    }
+    void this.timeTracker.dispose();
   }
 
-  async loadSettings(): Promise<void> {
-    const loaded = (await this.loadData()) as Partial<ProjectTaskFocusSettings> | null;
-    this.settings = { ...DEFAULT_SETTINGS, ...(loaded ?? {}) };
+  public async loadSettings(): Promise<void> {
+    const loaded: unknown = await this.loadData();
+    if (loaded && typeof loaded === "object") {
+      this.settings = {
+        ...DEFAULT_SETTINGS,
+        ...(loaded as Partial<PluginSettings>),
+      };
+    } else {
+      this.settings = { ...DEFAULT_SETTINGS };
+    }
   }
 
-  async saveSettings(): Promise<void> {
+  public async saveSettings(): Promise<void> {
     await this.saveData(this.settings);
-  }
-
-  async onSettingsChanged(): Promise<void> {
-    this.timerService.setAutoSaveInterval(this.settings.autoSaveIntervalSeconds);
-    const focusView = this.getFocusView();
-    if (focusView) {
-      const active = this.app.workspace.getActiveFile();
-      if (active && active.extension === "md") {
-        await focusView.loadFile(active, true);
-      }
+    const view = this.getActiveFocusView();
+    if (view) {
+      await view.refreshActiveFile();
     }
   }
 
-  private getFocusView(): TaskFocusView | null {
-    const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_TASK_FOCUS);
-    if (leaves.length === 0) {
-      return null;
-    }
+  private getActiveFocusView(): TaskFocusView | null {
+    const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_PROJECT_TASK_FOCUS);
+    if (leaves.length === 0) return null;
     const view = leaves[0].view;
     return view instanceof TaskFocusView ? view : null;
   }
 
-  private async activateFocusView(): Promise<void> {
-    const activeFile = this.app.workspace.getActiveFile();
+  private async activateView(): Promise<TaskFocusView | null> {
     const { workspace } = this.app;
+    let leaf: WorkspaceLeaf | null = null;
+    const leaves = workspace.getLeavesOfType(VIEW_TYPE_PROJECT_TASK_FOCUS);
 
-    let leaf = workspace.getLeavesOfType(VIEW_TYPE_TASK_FOCUS)[0];
-    if (!leaf) {
-      const newLeaf = workspace.getLeaf("tab");
-      await newLeaf.setViewState({
-        type: VIEW_TYPE_TASK_FOCUS,
+    if (leaves.length > 0) {
+      leaf = leaves[0];
+    } else {
+      leaf = workspace.getRightLeaf(false) ?? workspace.getLeaf(true);
+      await leaf.setViewState({
+        type: VIEW_TYPE_PROJECT_TASK_FOCUS,
         active: true,
       });
-      leaf = newLeaf;
     }
 
-    await workspace.revealLeaf(leaf);
-
+    workspace.revealLeaf(leaf);
     const view = leaf.view;
-    if (view instanceof TaskFocusView && activeFile && activeFile.extension === "md") {
-      await view.loadFile(activeFile, false);
+    if (view instanceof TaskFocusView) {
+      const currentFile = workspace.getActiveFile();
+      if (currentFile instanceof TFile && currentFile.extension === "md") {
+        await view.loadFile(currentFile);
+      }
+      return view;
     }
+    return null;
   }
 }

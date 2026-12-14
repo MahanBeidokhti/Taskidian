@@ -1,9 +1,9 @@
 {
   "id": "project-task-focus",
   "name": "Project Task Focus",
-  "version": "1.2.0",
+  "version": "2.0.0",
   "minAppVersion": "1.5.0",
-  "description": "Distraction-free hierarchical task focus view with interactive zoom navigation and automatic parent-child time roll-up.",
-  "author": "Project Task Focus",
+  "description": "Distraction-free interactive task focus workspace with hierarchical time roll-ups and multi-note time analytics.",
+  "author": "Project Task Focus Contributors",
   "isDesktopOnly": false
 }

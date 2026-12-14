@@ -1,17 +1,26 @@
-export type TimeMetadataFormat = "emoji" | "dataview";
-
-export interface ProjectTaskFocusSettings {
+export interface PluginSettings {
+  /** Target heading text to parse under (matches plain text or Markdown # headings). */
   targetHeading: string;
-  timeFormat: TimeMetadataFormat;
-  autoSaveIntervalSeconds: number;
+  /** Prefix used for nested task comment/note lines (e.g. "> "). */
   commentPrefix: string;
-  followActiveNote: boolean;
+  /** Minimum elapsed seconds required before a timer session is saved to Markdown. */
+  minSessionSeconds: number;
+  /** Optional folder path restricting multi-file analytics scans (blank = entire vault). */
+  dailyNotesFolder: string;
+  /** Automatically sync active focus view when switching Obsidian notes. */
+  autoFollowActiveNote: boolean;
+  /** Automatically pause active timer when marking the tracked task complete. */
+  autoPauseOnComplete: boolean;
+  /** Automatically switch a running timer to the newly opened/focused task when navigating. */
+  switchTimerOnFocusChange: boolean;
 }
 
-export const DEFAULT_SETTINGS: ProjectTaskFocusSettings = {
+export const DEFAULT_SETTINGS: PluginSettings = {
   targetHeading: "🗂️ Projects",
-  timeFormat: "emoji",
-  autoSaveIntervalSeconds: 30,
   commentPrefix: "> ",
-  followActiveNote: true,
+  minSessionSeconds: 30,
+  dailyNotesFolder: "",
+  autoFollowActiveNote: true,
+  autoPauseOnComplete: true,
+  switchTimerOnFocusChange: true,
 };

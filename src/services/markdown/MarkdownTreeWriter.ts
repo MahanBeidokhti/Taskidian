@@ -1,85 +1,84 @@
-import { ProjectTaskFocusSettings } from "../../models/PluginSettings";
-import { ParsedTaskTree, TaskNode, TaskTreeUtils } from "../../models/TaskNode";
+import {
+  ParsedTaskTree,
+  TaskNode,
+  formatDuration,
+  recalculateTreeTotals,
+} from "../../models/TaskNode";
+
+export interface WriteOptions {
+  commentPrefix: string;
+  indentUnit: string;
+}
 
 export class MarkdownTreeWriter {
-  serializeTree(
-    roots: TaskNode[],
-    indentUnit: string,
-    settings: ProjectTaskFocusSettings
-  ): string[] {
-    this.ensureRollups(roots);
+  /**
+   * Serializes a task tree into Markdown lines.
+   * Guarantees every line writes its rolled-up totalSeconds via [⏱️ HH:MM:SS].
+   */
+  public serialize(roots: TaskNode[], options: WriteOptions): string[] {
+    recalculateTreeTotals(roots);
+
     const lines: string[] = [];
+    const indentUnit = options.indentUnit || "  ";
+    const commentPrefix = options.commentPrefix.endsWith(" ")
+      ? options.commentPrefix
+      : `${options.commentPrefix} `;
 
-    const writeNode = (node: TaskNode, parentIndent: string, isRoot: boolean): void => {
-      const indent = node.rawIndent || (isRoot ? "" : `${parentIndent}${indentUnit}`);
-      const checkboxPart = node.isCheckbox ? (node.completed ? "[x] " : "[ ] ") : "";
+    const emitNode = (node: TaskNode, depth: number): void => {
+      const indent = indentUnit.repeat(depth);
+      const checkboxPart = node.isCheckbox
+        ? node.completed
+          ? "[x] "
+          : "[ ] "
+        : "";
       const timePart =
-        node.totalSeconds > 0 ? ` ${this.formatTimeTag(node.totalSeconds, settings)}` : "";
+        node.totalSeconds > 0 ? ` [⏱️ ${formatDuration(node.totalSeconds)}]` : "";
 
-      lines.push(`${indent}${node.bulletMarker} ${checkboxPart}${node.text}${timePart}`);
+      lines.push(`${indent}${node.bullet} ${checkboxPart}${node.title}${timePart}`);
 
-      const childIndent = `${indent}${indentUnit}`;
+      const commentIndent = indentUnit.repeat(depth + 1);
       for (const comment of node.comments) {
-        const prefix = settings.commentPrefix;
-        lines.push(`${childIndent}${prefix}${comment}`);
+        const trimmed = comment.text.trim();
+        if (trimmed.length > 0) {
+          lines.push(`${commentIndent}${commentPrefix}${trimmed}`);
+        }
       }
 
       for (const child of node.children) {
-        writeNode(child, indent, false);
+        emitNode(child, depth + 1);
       }
     };
 
     for (const root of roots) {
-      writeNode(root, "", true);
+      emitNode(root, 0);
     }
 
     return lines;
   }
 
-  applyTreeToContent(
+  /**
+   * Atomically replaces ONLY [listStartLineIndex, listEndLineIndex) inside originalContent,
+   * preserving all surrounding content and line endings byte-for-byte.
+   */
+  public spliceIntoContent(
     originalContent: string,
     parsed: ParsedTaskTree,
-    updatedRoots: TaskNode[],
-    settings: ProjectTaskFocusSettings
+    options: Pick<WriteOptions, "commentPrefix">
   ): string {
-    if (!parsed.foundHeading) {
-      throw new Error(`Target heading "${settings.targetHeading}" not found.`);
+    if (!parsed.headingFound || parsed.listStartLineIndex < 0) {
+      return originalContent;
     }
 
-    const lineEnding = originalContent.includes("\r\n") ? "\r\n" : "\n";
     const lines = originalContent.split(/\r?\n/);
-
-    const serializedLines = this.serializeTree(
-      updatedRoots,
-      parsed.detectedIndentUnit,
-      settings
-    );
+    const serialized = this.serialize(parsed.roots, {
+      commentPrefix: options.commentPrefix,
+      indentUnit: parsed.indentUnit,
+    });
 
     const before = lines.slice(0, parsed.listStartLineIndex);
     const after = lines.slice(parsed.listEndLineIndex);
+    const combined = [...before, ...serialized, ...after];
 
-    return [...before, ...serializedLines, ...after].join(lineEnding);
-  }
-
-  private ensureRollups(roots: TaskNode[]): void {
-    const compute = (node: TaskNode): number => {
-      let childrenTotal = 0;
-      for (const child of node.children) {
-        childrenTotal += compute(child);
-      }
-      node.totalSeconds = node.ownSeconds + childrenTotal;
-      return node.totalSeconds;
-    };
-
-    for (const root of roots) {
-      compute(root);
-    }
-  }
-
-  private formatTimeTag(seconds: number, settings: ProjectTaskFocusSettings): string {
-    if (settings.timeFormat === "dataview") {
-      return `[time:: ${TaskTreeUtils.formatDurationCompact(seconds)}]`;
-    }
-    return `[⏱️ ${TaskTreeUtils.formatDurationHMS(seconds)}]`;
+    return combined.join(parsed.eol);
   }
 }

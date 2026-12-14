@@ -7,14 +7,20 @@
     "target": "ES2020",
     "allowJs": false,
     "noImplicitAny": true,
-    "strict": true,
     "strictNullChecks": true,
-    "noImplicitReturns": true,
+    "strict": true,
     "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noImplicitReturns": true,
     "moduleResolution": "node",
     "importHelpers": true,
     "isolatedModules": true,
-    "lib": ["DOM", "ES2020"]
+    "lib": [
+      "DOM",
+      "ES2020"
+    ]
   },
-  "include": ["src/**/*.ts"]
+  "include": [
+    "src/**/*.ts"
+  ]
 }
